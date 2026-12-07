@@ -121,17 +121,24 @@ export interface GuidRecord extends GuidShapeSource, RecordOrigin {
 export class MergedGuids extends Map<string, GuidRecord> {
   private keptApart = 0;
   private readonly keptApartGuids = new Set<string>();
-  private readonly copies = new Map<string, string[]>();
+  private readonly copies = new Map<string, Array<{ minted: string; origin?: ModelOrigin; byteOffset: number }>>();
   private readonly keptApartIds = new Set<number>();
 
   /** A record repeating `guid` was kept apart by content and re-stamped as `minted`, written as `finalId`. */
-  noteKeptApart(guid: string, minted: string, finalId: number): void {
+  noteKeptApart(guid: string, minted: string, finalId: number, origin?: ModelOrigin, byteOffset = 0): void {
     this.keptApart++;
     this.keptApartIds.add(finalId);
     this.keptApartGuids.add(guid);
+    const entry = { minted, origin, byteOffset };
     const copies = this.copies.get(guid);
-    if (copies === undefined) this.copies.set(guid, [minted]);
-    else copies.push(minted);
+    if (copies === undefined) this.copies.set(guid, [entry]);
+    else {
+      // Keep intra-model kept-apart copies in source byte order so emit-time copy
+      // selection matches PlannerGuids and Rust's ModelIndex::order (#12719).
+      let i = copies.length;
+      while (i > 0 && origin !== undefined && copies[i - 1].origin === origin && copies[i - 1].byteOffset > byteOffset) i--;
+      copies.splice(i, 0, entry);
+    }
   }
 
   /** {@link matchCopy} over the record written under `guid` and every copy re-stamped from it. */
@@ -145,7 +152,7 @@ export class MergedGuids extends Map<string, GuidRecord> {
   }
 
   private copiesOf(guid: string): GuidRecord[] {
-    return [guid, ...this.copies.get(guid) ?? []].map(g => this.get(g)).filter((r): r is GuidRecord => r !== undefined);
+    return [guid, ...(this.copies.get(guid) ?? []).map(copy => copy.minted)].map(g => this.get(g)).filter((r): r is GuidRecord => r !== undefined);
   }
 
   /**
