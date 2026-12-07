@@ -5,11 +5,10 @@
 import type { RenderOptions } from '@ifc-lite/renderer';
 import { viewerEntityType } from '@/components/viewer/walk/walkEntityType.js';
 import { collectPhotorealSceneAsync, type PhotorealSceneData } from './photoreal-scene.js';
+import { PhotorealEditWatch, photorealEditKey, photorealVisibility } from './photoreal-viewer-lookups.js';
 import { PhotorealPresenter, photorealBackdrop } from './photoreal-overlay.js';
 import { readViewerCamera, type ViewerCameraSnapshot } from './photoreal-camera.js';
-import {
-  hasPhotorealEntity, PhotorealBlockedError, photorealBlocker, photorealContentKey, PhotorealContentWatch, type PhotorealBlocker,
-} from './photoreal-watch.js';
+import { hasPhotorealEntity, PhotorealBlockedError, photorealBlocker, photorealContentKey, PhotorealContentWatch, type PhotorealBlocker } from './photoreal-watch.js';
 import { initialPhotorealStats, type PhotorealSessionOptions, type PhotorealStats } from './photoreal-types.js';
 import { PhotorealWorkerClient } from './photoreal-worker-client.js';
 import { PHOTOREAL_DEFAULT_SUN, PhotorealLightingSun } from './photoreal-sun.js';
@@ -58,6 +57,7 @@ export class PhotorealSession {
   private traced: PhotorealSceneData | undefined; // the scene the worker holds; its arrays are detached
   private presentedKey = ''; // imageKey() of the finished image on the overlay canvas
   private lastCameraKey = '';
+  private readonly edits = new PhotorealEditWatch(); // a material edit changes presets, not geometry
   /** When the traced view last changed: camera, light, quality, geometry or size. */
   private traceChangedAt = 0;
   private readonly stats = initialPhotorealStats();
@@ -131,8 +131,7 @@ export class PhotorealSession {
       if (blocker) throw new PhotorealBlockedError(blocker);
       const revision = this.readContentRevision();
       const key = photorealContentKey(frame, revision);
-      const { hiddenIds, isolatedIds } = frame;
-      const scene = await collectPhotorealSceneAsync(this.options.renderer.getScene(), { hiddenIds, isolatedIds, ownerType: viewerEntityType }, {
+      const scene = await collectPhotorealSceneAsync(this.options.renderer.getScene(), photorealVisibility(frame), {
         signal: this.abort.signal, readGeometryRevision: () => this.geometryEvents,
       });
       if (this.disposed) return null;
@@ -269,6 +268,7 @@ export class PhotorealSession {
       }
       this.scheduleRebuild();
     }
+    if (this.edits.changed()) this.scheduleRebuild();
     return false;
   }
 
@@ -291,21 +291,20 @@ export class PhotorealSession {
     const frame = this.options.renderOptions();
     const key = this.readContentKey(frame);
     const startedAt = performance.now();
+    const edits = photorealEditKey();
     const worker = this.worker;
     if (!worker) return;
     let retry = false;
     try {
       // A geometry event that changed nothing visible (GPU paging, a count
       // replay, a type Render excludes) ends after the walk: no copies, no BVH.
-      const data = await collectPhotorealSceneAsync(this.options.renderer.getScene(), {
-        hiddenIds: frame.hiddenIds, isolatedIds: frame.isolatedIds, ownerType: viewerEntityType,
-      }, {
+      const data = await collectPhotorealSceneAsync(this.options.renderer.getScene(), photorealVisibility(frame), {
         signal: this.abort.signal, unchangedFrom: this.traced?.signature, reuse: this.traced,
         readGeometryRevision: () => this.readContentRevision(),
         onChanged: () => { this.pauseTracing(); this.hideOverlay(); },
       });
       if (this.disposed || this.checkInvalidated()) return;
-      retry = key !== this.content.key;
+      retry = key !== this.content.key || edits !== photorealEditKey();
       if (retry) return;
       if (data) {
         if (data.pieces === 0) {
