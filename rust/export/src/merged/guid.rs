@@ -208,10 +208,8 @@ pub(super) fn reconcile_global_ids<'a>(index: &ModelIndex<'a>, compatible: bool,
             .map(|r| (r.final_id, &r.source));
         match match_copy(copies, ty, &ctx.origin.record(index.line_bytes(id))) {
             Match::Apart => { plan.kept_apart.insert(id); }
-            // Only the first local copy unifies; the emit loop re-stamps the others.
             Match::Onto(final_id) if first_local => {
-                plan.shared_remap.insert(id, final_id);
-                plan.skip.insert(id);
+                plan.shared_remap.insert(id, final_id); plan.skip.insert(id); plan.verified_types.insert(id);
             }
             _ => {}
         }
