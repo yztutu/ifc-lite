@@ -6,7 +6,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { BATCH_CONSTANTS } from './constants.js';
 import { LOD_MIN_TRIANGLES } from './lod-simplify.js';
-import { decodeSceneSnapshot, encodeSceneSnapshot, encodeSceneSnapshotInSlices, SCENE_SNAPSHOT_REVISION, sceneSnapshotPolicy, type SceneSnapshot } from './scene-snapshot.js';
+import { decodeSceneSnapshot, encodeSceneSnapshot, encodeSceneSnapshotInSlices, SCENE_SNAPSHOT_REVISION, sceneSnapshotPolicy, snapshotCrc32, type SceneSnapshot } from './scene-snapshot.js';
 
 function snapshot(): SceneSnapshot {
   return {
@@ -66,8 +66,76 @@ describe('scene snapshot format', () => {
   // If this fails you changed what a batch's bytes mean: bump
   // SCENE_SNAPSHOT_REVISION as well as these values, or stale snapshots draw garbage.
   it('pins the layout constants behind the revision', () => {
-    assert.deepStrictEqual([SCENE_SNAPSHOT_REVISION, BATCH_CONSTANTS.BYTES_PER_VERTEX, LOD_MIN_TRIANGLES], [5, 28, 500]);
-    assert.strictEqual(sceneSnapshotPolicy(true, false, null), '5|28|q|nolod|nochunk');
-    assert.strictEqual(sceneSnapshotPolicy(false, true, { cellSize: 40 }), `5|28|f|lod${LOD_MIN_TRIANGLES}|40`);
+    assert.deepStrictEqual([SCENE_SNAPSHOT_REVISION, BATCH_CONSTANTS.BYTES_PER_VERTEX, LOD_MIN_TRIANGLES], [6, 28, 500]);
+    assert.strictEqual(sceneSnapshotPolicy(true, false, null), '6|28|q|nolod|nochunk');
+    assert.strictEqual(sceneSnapshotPolicy(false, true, { cellSize: 40 }), `6|28|f|lod${LOD_MIN_TRIANGLES}|40`);
+  });
+
+  it('round-trips optional compact GPU pages with LOD1 buffers and 16-byte aligned zero-copy views', async () => {
+    const base = snapshot();
+    const withCompact: SceneSnapshot = {
+      ...base,
+      compactPages: [{
+        key: 'compact~0,0,0~grey~L10',
+        colorKey: 'compact~0,0,0~grey~L10#c0',
+        color: [0.5, 0.5, 0.5, 1],
+        origin: [0, 0, 0],
+        bounds: { min: [0, 0, 0], max: [1, 1, 1] },
+        quantized: { min: [0, 0, 0], step: 2 ** -10 },
+        normalModes: true,
+        expressIds: new Uint32Array([11, 12]),
+        vertexData: new Uint8Array(36).fill(7),
+        indices: new Uint16Array([0, 1, 2, 0]),
+        lodParts: [{ bounds: { min: [0, 0, 0], max: [1, 1, 1] }, lod0Start: 0, lod0Count: 3, lod1: true, lod1Start: 0, lod1Count: 3 }],
+        lod1Indices: new Uint16Array([2, 1, 0, 0]),
+        lod1VertexData: new Uint8Array(36).fill(3),
+      }],
+    };
+    const raw = await encodeSceneSnapshot(withCompact).arrayBuffer();
+    const decoded = decodeSceneSnapshot(raw);
+    assert.ok(decoded?.compactPages && decoded.compactPages.length === 1);
+    assert.deepStrictEqual(decoded.compactPages[0].expressIds, withCompact.compactPages![0].expressIds);
+    assert.deepStrictEqual(decoded.compactPages[0].vertexData, withCompact.compactPages![0].vertexData);
+    assert.deepStrictEqual(decoded.compactPages[0].indices, withCompact.compactPages![0].indices);
+    assert.deepStrictEqual(decoded.compactPages[0].lodParts, withCompact.compactPages![0].lodParts);
+    assert.deepStrictEqual(decoded.compactPages[0].lod1Indices, withCompact.compactPages![0].lod1Indices);
+    assert.deepStrictEqual(decoded.compactPages[0].lod1VertexData, withCompact.compactPages![0].lod1VertexData);
+    assert.strictEqual(decoded.compactPages[0].normalModes, true);
+
+    // Zero-copy decoding from a 16-byte-aligned Uint8Array subview (OPFS gpu.bin path)
+    const padded = new Uint8Array(raw.byteLength + 32);
+    padded.set(new Uint8Array(raw), 16);
+    const subview = padded.subarray(16, 16 + raw.byteLength);
+    const fromView = decodeSceneSnapshot(subview);
+    assert.ok(fromView?.compactPages && fromView.compactPages.length === 1);
+    assert.strictEqual(fromView.compactPages[0].vertexData.buffer, padded.buffer);
+    // Valid snapshot bytes starting at a 4-byte-aligned (non-16-byte-aligned) offset must be rejected.
+    const misaligned = new Uint8Array(raw.byteLength + 16);
+    misaligned.set(new Uint8Array(raw), 4);
+    assert.strictEqual(decodeSceneSnapshot(misaligned.subarray(4, 4 + raw.byteLength)), null);
+    // Checksum-valid snapshots with malformed compactPages row or non-array lodParts return null, not throw.
+    const tLen = new DataView(raw).getUint32(8, true), oldPStart = (16 + tLen + 15) & -16;
+    for (const mutate of [
+      (t: Record<string, unknown>) => { t.compactPages = [null]; },
+      (t: Record<string, unknown>) => { (t.compactPages as Record<string, unknown>[])[0].lodParts = {}; },
+      (t: Record<string, unknown>) => { (t.compactPages as Record<string, unknown>[])[0].quantized = { min: [0, 0, 0], step: 0 }; },
+    ]) {
+      const table = JSON.parse(new TextDecoder().decode(new Uint8Array(raw, 16, tLen))) as Record<string, unknown>;
+      mutate(table);
+      const tBytes = new TextEncoder().encode(JSON.stringify(table)), pStart = (16 + tBytes.byteLength + 15) & -16;
+      const out = new Uint8Array(pStart + raw.byteLength - oldPStart);
+      out.set(new Uint8Array(raw, 0, 16), 0);
+      new DataView(out.buffer).setUint32(8, tBytes.byteLength, true);
+      new DataView(out.buffer).setUint32(12, snapshotCrc32(tBytes), true);
+      out.set(tBytes, 16); out.set(new Uint8Array(raw, oldPStart), pStart);
+      assert.strictEqual(decodeSceneSnapshot(out.buffer), null);
+    }
+
+    // Unpaired LOD1 buffers on a compact page must be rejected to prevent GPU buffer leaks
+    const unpaired: SceneSnapshot = {
+      ...base,
+      compactPages: [{ ...withCompact.compactPages![0], lod1VertexData: undefined }],
+    };
+    assert.strictEqual(decodeSceneSnapshot(await encodeSceneSnapshot(unpaired).arrayBuffer()), null);
   });
 });

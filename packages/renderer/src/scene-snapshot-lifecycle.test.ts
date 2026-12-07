@@ -18,8 +18,12 @@ import { reorderSnapshotPieces } from './scene-snapshot-batches.js';
 import { PartialBatchRequests } from './partial-batch-requests.js';
 import { XRayAlpha } from './xray-alpha.js';
 import { classifyBatch } from './batch-visibility.js';
+import { batchEntityIdAnchor, resolveLaneEntityId } from './entity-color-table.js';
+import { POOL_STATE_USER_HIDDEN } from './gpu-instance-cull.js';
 
-(globalThis as unknown as { GPUBufferUsage: Record<string, number> }).GPUBufferUsage = { VERTEX: 32, INDEX: 16, UNIFORM: 64, COPY_DST: 8, COPY_SRC: 4, STORAGE: 128 };
+const hostGlobals = globalThis as Record<string, unknown>;
+hostGlobals.GPUBufferUsage = { MAP_READ: 1, VERTEX: 32, INDEX: 16, UNIFORM: 64, COPY_DST: 8, COPY_SRC: 4, STORAGE: 128, INDIRECT: 256 };
+hostGlobals.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
 
 const RED: [number, number, number, number] = [1, 0, 0, 1];
 const BLUE: [number, number, number, number] = [0, 0, 1, 1];
@@ -49,10 +53,16 @@ let failCreateAfter: number;
 function stubDevice(): GPUDevice {
   return {
     limits: { maxBufferSize: 1 << 28 },
-    createBuffer: ({ usage }: { usage: number }) => {
+    createBuffer: ({ size, usage }: { size: number; usage: number }) => {
       if (failCreateAfter-- === 0) throw new Error('out of memory');
-      return { usage, destroyed: false, destroy() { destroyed++; this.destroyed = true; } };
+      return { size, usage, destroyed: false, destroy() { destroyed++; this.destroyed = true; } };
     },
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createShaderModule: () => ({}),
+    createComputePipeline: () => ({}),
+    pushErrorScope() {},
+    popErrorScope: async () => null,
     createBindGroup: () => ({}),
     // Finalize assembles a streamed bucket's batch from its fragments on the GPU.
     createCommandEncoder: () => ({
@@ -424,6 +434,149 @@ describe('colour-merged lane ids survive finalize, rebuild, snapshot and release
     const after = holding(scene);
     assert.notStrictEqual(after, before, 'rebuilt');
     assert.deepStrictEqual(after.laneIds, [2]);
+  });
+
+  it('adopts an f32 snapshot onto a quantized scene while rejecting a quantized snapshot on an f32 scene', async () => {
+    const device = stubDevice();
+    const f32Scene = new Scene();
+    f32Scene.setQuantizedBatches(false);
+    let f32Snap: SceneSnapshot | null = null;
+    f32Scene.captureNextFinalize((s) => { f32Snap = s; });
+    f32Scene.clearFlatGeometry();
+    f32Scene.queueMeshes(model());
+    f32Scene.flushPending(device, pipeline, 1000);
+    await f32Scene.finalizeStreamingAsync(device, pipeline);
+    assert.ok(f32Snap);
+
+    const qTarget = freshScene();
+    assert.ok(qTarget.adoptSceneSnapshot(await roundTrip(f32Snap), device, pipeline), 'f32 snapshot adopts on quantized scene');
+
+    const qSnap = (await captureScene(model(), device))!;
+    const fTarget = new Scene();
+    fTarget.setQuantizedBatches(false);
+    assert.strictEqual(fTarget.adoptSceneSnapshot(await roundTrip(qSnap), device, pipeline), null, 'quantized snapshot refused on f32 scene');
+  });
+
+  it('commits a direct GPU snapshot that survives federated rebuilds, toggles visibility, and clears cleanly', async () => {
+    const device = stubDevice();
+    const snap = (await captureScene(model(), device))!;
+    const target = freshScene();
+    const adoption = target.adoptSceneSnapshot(await roundTrip(snap), device, pipeline);
+    assert.ok(adoption);
+    assert.strictEqual(target.isSceneSnapshotHydrating(), true);
+    assert.strictEqual(target.commitDirectSnapshot(adoption, 0), true);
+    assert.strictEqual(target.isSceneSnapshotHydrating(), false);
+    assert.strictEqual(target.hasDirectSnapshot(), true);
+    const initialCount = target.getBatchedMeshes().length;
+    assert.ok(initialCount > 0);
+
+    // Hide & unhide without destroying GPU batches
+    assert.strictEqual(target.setDirectSnapshotHidden(true), true);
+    assert.strictEqual(target.getBatchedMeshes().length, 0);
+    assert.strictEqual(target.setDirectSnapshotHidden(false), true);
+    assert.strictEqual(target.getBatchedMeshes().length, initialCount);
+
+    // Federated rebuild keeps model 0 direct snapshot when model 0 stays present,
+    // and subsequent in-place batchedMeshes pushes remain visible through getBatchedMeshes().
+    target.clearFlatGeometryForRebuild([], new Set([0, 1]));
+    assert.strictEqual(target.hasDirectSnapshot(), true);
+    assert.strictEqual(target.getBatchedMeshes().length, initialCount);
+    target.queueMeshes([{ ...model()[0], expressId: 901, modelIndex: 1 }]);
+    target.flushPending(device, pipeline, 1000);
+    assert.ok(target.getBatchedMeshes().length > initialCount, 'in-place streaming push invalidates combinedCache');
+
+    // Removing model 0 destroys direct snapshot and frees buffers
+    target.clearFlatGeometryForRebuild([], new Set([1]));
+    assert.strictEqual(target.hasDirectSnapshot(), false);
+    assert.strictEqual(target.getBatchedMeshes().length, 0);
+  });
+
+  it('tracks explicit modelIndex ownership without recording 0 and hides owned instanced templates', async () => {
+    const device = stubDevice(), snap = (await captureScene(model(), device))!, target = freshScene();
+    const adoption = target.adoptSceneSnapshot(await roundTrip(snap), device, pipeline);
+    assert.ok(adoption);
+    // Commit a model-0 snapshot explicitly as model 1; unrelated later batches must stay untouched
+    assert.strictEqual(target.commitDirectSnapshot(adoption, 1), true);
+    const shard = {
+      templates: [{ positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), indices: new Uint32Array([0, 1, 2]), origin: [0, 0, 0] as [number, number, number] }],
+      instances: [{ templateIndex: 0, entityId: 500, transform: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]), color: [0.5, 0.5, 0.5, 1] as [number, number, number, number] }],
+      carriesItemIds: false,
+    };
+    target.addInstancedShard(device, shard, 1);
+    assert.strictEqual(target.getInstancedTemplates().length, 1);
+    target.clearFlatGeometryForRebuild([], new Set([1]));
+    assert.strictEqual(target.hasDirectSnapshot(), true);
+    const originBefore = [...(target.getBatchedMeshes()[0].origin ?? [0, 0, 0])];
+    assert.strictEqual(target.setModelTranslation(1, [5, 0, 0]), true);
+    assert.strictEqual((target.getBatchedMeshes()[0].origin?.[0] ?? 0) - originBefore[0], 5);
+    assert.strictEqual(target.setDirectSnapshotHidden(true), true);
+    assert.deepStrictEqual([target.getBatchedMeshes().length, target.getInstancedTemplates().length, target.getInstancedTemplatesOf(500).length], [0, 0, 0]);
+    assert.strictEqual(target.setDirectSnapshotHidden(false), true);
+    assert.ok(target.getBatchedMeshes().length > 0 && target.getInstancedTemplates().length === 1 && target.getInstancedTemplatesOf(500).length === 1);
+  });
+
+  it('preserves direct snapshot compact pages across setQuantizedBatches(false -> true) without destroying them', async () => {
+    const device = stubDevice(), base = (await captureScene(model(), device))!;
+    const page = {
+      key: 'cp0', colorKey: 'cp0#0', color: [0.4, 0.5, 0.6, 1] as [number, number, number, number], origin: [0, 0, 0] as [number, number, number],
+      bounds: { min: [0, 0, 0] as [number, number, number], max: [1, 1, 1] as [number, number, number] },
+      quantized: { min: [0, 0, 0] as [number, number, number], step: 2 ** -10 },
+      expressIds: new Uint32Array([77]), vertexData: new Uint8Array(36).fill(7), indices: new Uint16Array([0, 1, 2, 0]),
+      lodParts: [{ bounds: { min: [0, 0, 0] as [number, number, number], max: [1, 1, 1] as [number, number, number] }, lod0Start: 0, lod0Count: 3, lod1: false, lod1Start: 0, lod1Count: 0 }],
+    };
+    const target = freshScene(), adoption = target.adoptSceneSnapshot(await roundTrip({ ...base, compactPages: [page] }), device, pipeline);
+    assert.ok(adoption && target.commitDirectSnapshot(adoption, 0));
+    const fullBatchCount = target.getBatchedMeshes().length;
+    assert.strictEqual(target.getCompactStats()?.paged, 1);
+    target.setQuantizedBatches(false);
+    assert.deepStrictEqual([target.getBatchedMeshes().length, target.getCompactStats()], [fullBatchCount - 1, null]);
+    target.setQuantizedBatches(true);
+    assert.deepStrictEqual([target.getBatchedMeshes().length, target.getCompactStats()?.paged], [fullBatchCount, 1]);
+
+    // High-ID compact page (>= 2^24) retains high bits in its entity-ID anchor and resolves uploaded vertex lane
+    const highId = 16_777_217, highVerts = new Uint8Array(36), highDv = new DataView(highVerts.buffer);
+    for (let v = 0; v < 3; v++) highDv.setUint32(v * 12 + 8, highId & 0x00FFFFFF, true);
+    const highTarget = freshScene();
+    assert.ok(highTarget.adoptSceneSnapshot(await roundTrip({ ...base, compactPages: [{ ...page, expressIds: new Uint32Array([highId]), vertexData: highVerts }] }), device, pipeline));
+    const compactBatch = highTarget.getBatchedMeshes().find((b) => b.expressIds.includes(highId))!;
+    const uploadedLane = new DataView(Uint8Array.from(contents.get(compactBatch.vertexBuffer)!).buffer).getUint32(8, true);
+    const anchor = batchEntityIdAnchor(compactBatch);
+    assert.strictEqual(anchor, highId);
+    assert.strictEqual(resolveLaneEntityId(anchor!, uploadedLane), highId);
+  });
+
+  it('hides only the direct-snapshot model occurrence in GpuInstancePool and CPU selection when two models share an expressId', async () => {
+    const device = stubDevice(), snap = (await captureScene(model(), device))!, target = freshScene();
+    assert.strictEqual(target.setGpuInstancing(true), true);
+    const adoption = target.adoptSceneSnapshot(await roundTrip(snap), device, pipeline);
+    assert.ok(adoption && target.commitDirectSnapshot(adoption, 0));
+    const shardAt = (tx: number) => ({
+      templates: [{ positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), indices: new Uint32Array([0, 1, 2]), origin: [tx, 0, 0] as [number, number, number] }],
+      instances: [{ templateIndex: 0, entityId: 500, transform: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]), color: [0.5, 0.5, 0.5, 1] as [number, number, number, number] }],
+      carriesItemIds: false,
+    });
+    target.addInstancedShard(device, shardAt(10), 0);
+    target.addInstancedShard(device, shardAt(100), 1);
+    const pool = target.getGpuInstancePool()!, bitCalls: Array<[number, number, boolean]> = [], origSetBit = pool.setVisibilityBit.bind(pool);
+    pool.setVisibilityBit = (idx: number, bit: number, on: boolean) => { bitCalls.push([idx, bit, on]); origSetBit(idx, bit, on); };
+    const residentBefore = target.getResidentGpuBytes().total;
+    assert.strictEqual(target.setDirectSnapshotHidden(true), true);
+    assert.strictEqual(target.getResidentGpuBytes().total, residentBefore);
+    target.setInstancedVisibility(null, null);
+    assert.deepStrictEqual(bitCalls, [[0, POOL_STATE_USER_HIDDEN, true]]);
+    // Separated nonzero origins (Z-up -> Y-up lies on y=0, z in [-1, 0]): hidden model 0 (x=10) misses, visible model 1 (x=100) hits before and after release
+    assert.strictEqual(target.raycast({ x: 10.2, y: 5, z: -0.2 }, { x: 0, y: -1, z: 0 }), null);
+    assert.strictEqual(target.raycast({ x: 100.2, y: 5, z: -0.2 }, { x: 0, y: -1, z: 0 })?.expressId, 500);
+    target.releaseGeometryData();
+    assert.strictEqual(target.raycast({ x: 10.2, y: 5, z: -0.2 }, { x: 0, y: -1, z: 0 }), null);
+    assert.strictEqual(target.raycast({ x: 100.2, y: 5, z: -0.2 }, { x: 0, y: -1, z: 0 })?.expressId, 500);
+    bitCalls.length = 0;
+    assert.strictEqual(target.setDirectSnapshotHidden(false), true);
+    target.setInstancedVisibility(null, null);
+    assert.deepStrictEqual(bitCalls, [[0, POOL_STATE_USER_HIDDEN, false]]);
+    const revBeforeClear = target.getPickGeometryRevision();
+    target.clearDirectSnapshot();
+    assert.ok(target.getPickGeometryRevision() > revBeforeClear);
   });
 });
 
