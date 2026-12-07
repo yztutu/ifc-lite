@@ -21,6 +21,7 @@
 import type { IfcDataStore } from '@ifc-lite/parser';
 import { BARE_REF_RE, filterHiddenRefsFromRelationshipLine } from './reference-collector.js';
 import { readStepSlots, replaceStepArgument, splitStepListBody, unwrapStepListSlot } from './step-argument-parser.js';
+import { stepRecordId } from './step-record-frame.js';
 import type { IfcSchemaVersion } from './schema-converter.js';
 
 /**
@@ -380,9 +381,9 @@ export function applyInverseFolds(lines: string[], claims: InverseClaims): strin
   const pending = new Map(claims.folds);
   const maxReferenceId = Number.MAX_SAFE_INTEGER;
   for (let i = 0; i < lines.length && pending.size > 0; i++) {
-    const rel = Number(/^#(\d+)=/.exec(lines[i])?.[1]);
-    const fold = pending.get(rel);
-    if (fold === undefined) continue;
+    const rel = stepRecordId(lines[i]);
+    const fold = rel === null ? undefined : pending.get(rel);
+    if (rel === null || fold === undefined) continue;
     const rawSlot = readStepSlots(lines[i], maxReferenceId)?.slots[fold.partnerIndex];
     const list = rawSlot === undefined ? null : unwrapStepListSlot(rawSlot);
     if (list === null) continue;
