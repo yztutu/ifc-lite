@@ -133,6 +133,7 @@ pub(super) fn finish_output(
     checks: &mut crate::schema_enum::ConversionChecks,
     parents: super::single_parents::ParentClaims,
     upgrade: &MergedUpgrade,
+    dropped_shapes: &HashSet<u32>,
     offset: u32,
     data: usize,
 ) -> std::io::Result<()> {
@@ -167,6 +168,7 @@ pub(super) fn finish_output(
             stats.written += added.len();
         }
     }
+    stats.written = stats.written.saturating_sub(super::orphan_shape::withhold_orphaned_shapes(out, data, dropped_shapes));
     stats.warnings.extend(checks.warnings());
     out.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
     Ok(())
