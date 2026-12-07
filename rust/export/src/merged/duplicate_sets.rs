@@ -21,7 +21,8 @@ use ifc_lite_core::parser::StepRecord;
 use ifc_lite_core::step_encoding::decode_step_literal;
 use ifc_lite_core::{slot, EntityScanner, IfcType};
 
-use super::read_leading_guid;
+use super::super::plan::{ModelIndex, ModelPlan, PlanCtx};
+use super::{content_matches, is_shared_container_type, read_leading_guid, GuidRecord};
 use crate::step_text::ref_spans;
 
 /// How many elements the warning names.
@@ -109,4 +110,80 @@ pub(super) fn kept_apart_warnings(
     let kept_type = "occurrence(s) keep the first model's type over a later model's edited type";
     let warnings = [summary(elements.len(), same_name, &entries), summary(occurrences.len(), kept_type, &typed)];
     warnings.into_iter().flatten().collect()
+}
+
+/// Later records kept apart by content (#12648) and unified containers with differing attributes (#12661).
+#[derive(Default)]
+pub(in crate::merged) struct KeptApart {
+    count: usize,
+    guids: BTreeSet<String>,
+    copies: HashMap<String, Vec<String>>,
+    /// The copies' final ids, and each model's id offset and label, for [`kept_apart_warnings`].
+    ids: HashSet<u32>,
+    models: Vec<(u32, String)>,
+    container_diffs_count: usize,
+    container_diffs: BTreeSet<String>,
+}
+
+impl KeptApart {
+    /// The next model, in merge order, starts past `offset`.
+    pub(in crate::merged) fn begin_model(&mut self, offset: u32, label: &str) {
+        self.models.push((offset, label.to_owned()));
+    }
+
+    /// A record repeating `guid` was kept apart by content and re-stamped as `minted`, written as `final_id`.
+    pub(in crate::merged) fn note(&mut self, guid: &str, minted: &str, final_id: u32) {
+        self.count += 1;
+        self.guids.insert(guid.to_owned());
+        self.copies.entry(guid.to_owned()).or_default().push(minted.to_owned());
+        self.ids.insert(final_id);
+    }
+
+    /// Record unified spatial containers whose own attributes differed from the earlier model's (#12661).
+    pub(in crate::merged) fn note_container_diffs(&mut self, diffs: &[(String, String)], model_label: &str) {
+        for (ty, guid) in diffs {
+            self.container_diffs_count += 1;
+            self.container_diffs.insert(format!("{ty} {guid} from model {model_label}"));
+        }
+    }
+
+    /// The record written under `guid`, then every copy re-stamped from it.
+    pub(in crate::merged) fn copies_of<'m, 'a>(&'m self, guid: &'m str, records: &'m HashMap<String, GuidRecord<'a>>) -> impl Iterator<Item = &'m GuidRecord<'a>> {
+        let copies = self.copies.get(guid).into_iter().flatten().map(String::as_str);
+        std::iter::once(guid).chain(copies).filter_map(move |g| records.get(g))
+    }
+
+    /// Merge content warnings: kept-apart records, duplicate sets/types (#12648), and unified container diffs (#12661).
+    pub(in crate::merged) fn warnings(&self, out: &str, untyped: &[(u32, u32, u32)]) -> Vec<String> {
+        let mut out_warnings = Vec::new();
+        if self.count > 0 {
+            let named: Vec<&str> = self.guids.iter().take(NAMED_ELEMENTS).map(String::as_str).collect();
+            out_warnings.push(format!(
+                "{} record(s) repeat an earlier model's GlobalId with different content and were written with new GlobalIds instead of being merged (#12648): {}",
+                self.count, named.join(", "),
+            ));
+            out_warnings.extend(kept_apart_warnings(out, &self.ids, untyped, &self.models));
+        }
+        if self.container_diffs_count > 0 {
+            let named: Vec<&str> = self.container_diffs.iter().take(NAMED_ELEMENTS).map(String::as_str).collect();
+            out_warnings.push(format!(
+                "{} spatial container(s) unified by GlobalId with differing attributes; the earlier model's attributes were kept (#12661): {}",
+                self.container_diffs_count, named.join("; "),
+            ));
+        }
+        out_warnings
+    }
+}
+
+/// Collect included shared containers that unified onto an earlier record with the same GlobalId while differing in own attributes (#12661).
+pub(super) fn collect_container_diffs(index: &ModelIndex, plan: &mut ModelPlan, ctx: &PlanCtx) {
+    for &id in &index.order {
+        if !ctx.included.contains(&id) { continue; }
+        let Some(guid) = plan.local_guids.get(&id) else { continue };
+        let Some(prior) = ctx.guid_to_final.get(guid) else { continue };
+        if plan.shared_remap.get(&id) != Some(&prior.final_id) { continue; }
+        let ty = index.type_of.get(&id).map(String::as_str).unwrap_or("");
+        if !is_shared_container_type(ty) || content_matches(&prior.source, &ctx.origin.record(index.line_bytes(id))) { continue; }
+        plan.container_diffs.push((IfcType::from_str(ty).name().to_owned(), guid.clone()));
+    }
 }

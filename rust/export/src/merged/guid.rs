@@ -6,7 +6,7 @@
 //! unify or re-stamp a duplicated GlobalId across federated models.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use crate::rooted_type::is_rooted_type;
@@ -161,11 +161,15 @@ pub(super) struct GuidRecord<'a> {
 /// own conversion would otherwise duplicate it. Such repeats unify by GlobalId
 /// alone, as before. Known gap: an edit made together with a schema conversion
 /// or a unit change goes undetected.
-pub(super) fn unifies_by_content(type_upper: &str, earlier: &SourceRecord, later: &SourceRecord) -> bool {
-    is_shared_container_type(type_upper)
-        || earlier.origin.schema != later.origin.schema
+/// Whether two records share schema & unit and have equal own content keys (references as positions only).
+pub(super) fn content_matches(earlier: &SourceRecord, later: &SourceRecord) -> bool {
+    earlier.origin.schema != later.origin.schema
         || !units_compatible(earlier.origin.scale, later.origin.scale)
         || earlier.key().zip(later.key()).is_some_and(|(a, b)| a == b)
+}
+
+pub(super) fn unifies_by_content(type_upper: &str, earlier: &SourceRecord, later: &SourceRecord) -> bool {
+    is_shared_container_type(type_upper) || content_matches(earlier, later)
 }
 
 /// What a later record repeating a GlobalId unifies onto (#12648).
@@ -220,64 +224,12 @@ pub(super) fn reconcile_global_ids<'a>(index: &ModelIndex<'a>, compatible: bool,
             _ => {}
         }
     }
-}
-
-/// How many GlobalIds the kept-apart warning names.
-const NAMED_GUIDS: usize = 3;
-
-/// The later records written with a new GlobalId because their content differs
-/// from the earlier record's (#12648), reported once as a merge warning. The
-/// warning names the lowest GlobalIds rather than the first written, as the
-/// TypeScript twin (`MergedGuids.noteKeptApart` / `warnings`) writes records
-/// in another order. Each such copy is remembered under the GlobalId it
-/// repeats, so a later model carrying the same edit unifies onto it rather
-/// than being re-stamped again.
-#[derive(Default)]
-pub(super) struct KeptApart {
-    count: usize,
-    guids: BTreeSet<String>,
-    copies: HashMap<String, Vec<String>>,
-    /// The copies' final ids, and each model's id offset and label, for [`duplicate_sets`].
-    ids: HashSet<u32>,
-    models: Vec<(u32, String)>,
-}
-
-impl KeptApart {
-    /// The next model, in merge order, starts past `offset`.
-    pub(super) fn begin_model(&mut self, offset: u32, label: &str) {
-        self.models.push((offset, label.to_owned()));
-    }
-
-    /// A record repeating `guid` was kept apart by content and re-stamped as `minted`, written as `final_id`.
-    pub(super) fn note(&mut self, guid: &str, minted: &str, final_id: u32) {
-        self.count += 1;
-        self.guids.insert(guid.to_owned());
-        self.copies.entry(guid.to_owned()).or_default().push(minted.to_owned());
-        self.ids.insert(final_id);
-    }
-
-    /// The record written under `guid`, then every copy re-stamped from it.
-    pub(super) fn copies_of<'m, 'a>(&'m self, guid: &'m str, records: &'m HashMap<String, GuidRecord<'a>>) -> impl Iterator<Item = &'m GuidRecord<'a>> {
-        let copies = self.copies.get(guid).into_iter().flatten().map(String::as_str);
-        std::iter::once(guid).chain(copies).filter_map(move |g| records.get(g))
-    }
-
-    /// The kept-apart warning, then [`duplicate_sets`]' two over the written `out`. `untyped` holds each
-    /// occurrence a later typing rel lost to an earlier one, with that rel's type and the rel itself.
-    pub(super) fn warnings(&self, out: &str, untyped: &[(u32, u32, u32)]) -> Vec<String> {
-        if self.count == 0 {
-            return Vec::new();
-        }
-        let named: Vec<&str> = self.guids.iter().take(NAMED_GUIDS).map(String::as_str).collect();
-        let kept = format!(
-            "{} record(s) repeat an earlier model's GlobalId with different content and were written with new GlobalIds instead of being merged (#12648): {}",
-            self.count, named.join(", "),
-        );
-        std::iter::once(kept)
-            .chain(duplicate_sets::kept_apart_warnings(out, &self.ids, untyped, &self.models))
-            .collect()
+    if compatible {
+        duplicate_sets::collect_container_diffs(index, plan, ctx);
     }
 }
+
+pub(super) use duplicate_sets::KeptApart;
 
 /// True when `type_upper` is a **rooted** entity (an `IfcRoot` subtype). Delegates
 /// to the crate's shared, schema-driven [`crate::rooted_type::is_rooted_type`],
