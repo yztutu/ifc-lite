@@ -1,5 +1,11 @@
 # @ifc-lite/drawing-2d
 
+## 6.1.0
+
+### Minor Changes
+
+- [#12987](https://github.com/LTplus-AG/ifc-lite/pull/12987) [`32efdc7`](https://github.com/LTplus-AG/ifc-lite/commit/32efdc7803538456a21e6a9cb8bd4877b14597e0) Thanks [@louistrue](https://github.com/louistrue)! - Sample per-segment nearest kept-half surface depth from the source mesh in `outlineToProjectionLines` instead of assigning one element-wide nearest extent to every contour edge, so sloped members behind an occluder (such as roof rafters beneath a roof slab) are classified as hidden rather than solid.
+
 ## 6.0.0
 
 ### Major Changes

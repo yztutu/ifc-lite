@@ -1,5 +1,13 @@
 # @ifc-lite/export
 
+## 7.2.1
+
+### Patch Changes
+
+- [#12512](https://github.com/LTplus-AG/ifc-lite/pull/12512) [`3476a41`](https://github.com/LTplus-AG/ifc-lite/commit/3476a414a16f8cd9c801f0b52d61f8e2404db254) Thanks [@petruconduraru](https://github.com/petruconduraru)! - Editing a value in a property or quantity set no longer blanks what the set says about itself. The rewritten `IfcPropertySet` keeps its `Description`, and the rewritten `IfcElementQuantity` keeps its `Description` and `MethodOfMeasurement` (`'BaseQuantities'` in the common authoring-tool exports), copied from the source set as written. A set created in the session still has none, and two same-named source sets on one element that disagree leave the rewritten set without either.
+
+- [#12422](https://github.com/LTplus-AG/ifc-lite/pull/12422) [`30fc397`](https://github.com/LTplus-AG/ifc-lite/commit/30fc3975b284e3ad22c9f9fffe9e882087a1d213) Thanks [@louistrue](https://github.com/louistrue)! - Merging files exported by the same authoring tool no longer writes their shared `IfcApplication` twice. When a later file's application has the same identifier, full name and version as one an earlier file wrote, compared as raw STEP text, it is dropped and its owner histories point at the earlier one. Two identical applications inside one input file stay separate, and so do applications whose raw text differs. The Rust merged writer in `@ifc-lite/wasm` does the same.
+
 ## 7.2.0
 
 ### Minor Changes

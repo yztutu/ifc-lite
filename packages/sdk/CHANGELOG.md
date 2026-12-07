@@ -1,5 +1,17 @@
 # @ifc-lite/sdk
 
+## 11.3.0
+
+### Minor Changes
+
+- [#12514](https://github.com/LTplus-AG/ifc-lite/pull/12514) [`d436691`](https://github.com/LTplus-AG/ifc-lite/commit/d436691397c5dd86fcd8bf0d820da07ab6fdfea1) Thanks [@petruconduraru](https://github.com/petruconduraru)! - `ifc-lite stats` and `model_stats` now convert every area and volume they sum to m2 and m3: by the quantity's own `Unit` when it declares one, else by its owning project's area, volume or length unit (including pending containment edits in live sessions). When a total converts non-SI quantities, `quantities.sourceUnits` (and `materials[].sourceUnits`) record the contributing source units, and the CLI and MCP text summaries state them; a project in square feet prints `9.29 m2 (converted from square foot)` instead of `100 m2`. Distinct quantity members read by the totals whose own `Unit` cannot be read have no known scale: they are left out of the totals and counted in `validation.unresolvedQuantityUnits` (shown in the text output too), rather than summed as written. Models already in SI are unchanged. `QuantityData` gains optional `explicitUnit`, `explicitUnitSiScale`, and `explicitUnitUnresolved`, so a quantity's own unit reaches `bim.quantities()`.
+
+### Patch Changes
+
+- Updated dependencies [[`3476a41`](https://github.com/LTplus-AG/ifc-lite/commit/3476a414a16f8cd9c801f0b52d61f8e2404db254), [`30fc397`](https://github.com/LTplus-AG/ifc-lite/commit/30fc3975b284e3ad22c9f9fffe9e882087a1d213), [`32efdc7`](https://github.com/LTplus-AG/ifc-lite/commit/32efdc7803538456a21e6a9cb8bd4877b14597e0)]:
+  - @ifc-lite/export@7.2.1
+  - @ifc-lite/drawing-2d@6.1.0
+
 ## 11.2.0
 
 ### Minor Changes
