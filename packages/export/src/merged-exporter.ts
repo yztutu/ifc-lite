@@ -42,7 +42,7 @@ import { armMergedModel } from './schema-converter-material-referent.js';
 import { PlannerGuids } from './merged-planner-guids.js';
 import { SharedProductShapes } from './merged-shared-shape.js';
 import { withheldTypeSets, type TypeSetVisibility } from './merged-type-sets.js';
-import { MergedGuids, recordOrigin, type ModelOrigin } from './merged-content-guids.js';
+import { buildModelOrigins, MergedGuids, recordOrigin, type ModelOrigin } from './merged-content-guids.js';
 import {
   canUnifyByGlobalId, canUnifyEmittedRecord, isRootedType, isRelationshipType,
   mintUniqueGuid, readLeadingGuid, replaceGlobalId, readLocalGuids,
@@ -869,7 +869,7 @@ export class MergedExporter {
       mergeSites: options.mergeSites,
       mergeBuildings: options.mergeBuildings,
       mergeStoreys: options.mergeStoreys,
-      origins: new Map<string, ModelOrigin>(models.filter(m => m.dataStore.source).map(m => [m.id, { schema: m.dataStore.schemaVersion || 'IFC4', scale: this.resolveUnitScale(m), bytes: asSourceBytes(m.dataStore.source!), index: getCompleteEntityIndex(m.dataStore) }])),
+      origins: buildModelOrigins(models, options.schema || 'IFC4', m => this.resolveUnitScale(m), (ds, t, l, p) => this.resolveDerivedUnitScale(ds, t, l, p), { length: primaryScale, area: this.resolveDerivedUnitScale(firstModel.dataStore, 'AREAUNIT', primaryScale, 2), volume: this.resolveDerivedUnitScale(firstModel.dataStore, 'VOLUMEUNIT', primaryScale, 3) }),
     };
   }
 
