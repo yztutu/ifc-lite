@@ -869,7 +869,7 @@ export class MergedExporter {
       mergeSites: options.mergeSites,
       mergeBuildings: options.mergeBuildings,
       mergeStoreys: options.mergeStoreys,
-      origins: buildModelOrigins(models, options.schema || 'IFC4', m => this.resolveUnitScale(m), (ds, t, l, p) => this.resolveDerivedUnitScale(ds, t, l, p), { length: primaryScale, area: this.resolveDerivedUnitScale(firstModel.dataStore, 'AREAUNIT', primaryScale, 2), volume: this.resolveDerivedUnitScale(firstModel.dataStore, 'VOLUMEUNIT', primaryScale, 3) }),
+      origins: buildModelOrigins(models, options.schema || 'IFC4', m => this.resolveUnitScale(m), (ds, t, l, p) => this.resolveDerivedUnitScale(ds, t, l, p), { length: primaryScale, area: this.resolveDerivedUnitScale(firstModel.dataStore, 'AREAUNIT', primaryScale, 2), volume: this.resolveDerivedUnitScale(firstModel.dataStore, 'VOLUMEUNIT', primaryScale, 3) }, options.unitReconciliation === 'normalize'),
     };
   }
 
